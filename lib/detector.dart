@@ -1,6 +1,7 @@
-// detector_page.dart
+// detector_page.dart - Improved OOD Detection
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:camera/camera.dart';
@@ -11,11 +12,8 @@ import 'package:firebase_database/firebase_database.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'hasil_page.dart';
 
-
-
-// Import service TFLite yang baru dibuat
-import 'tflite_service.dart';
-import 'hasil_page.dart'; // Import HasilPage
+// Import service yang sudah diperbaiki
+import 'model_service.dart';
 
 // --- PENTING: GANTI DENGAN API KEY ANDA ---
 const apiKey = "AIzaSyDhmVv9E88sPBeYB3mem28yUPVg_EnrDHw"; // GANTI DENGAN API KEY ANDA
@@ -31,25 +29,29 @@ class DetectorPage extends StatefulWidget {
 }
 
 class _DetectorPageState extends State<DetectorPage> with WidgetsBindingObserver {
-  File? _image; // Gambar yang sedang dipratinjau
+  File? _image;
   final ImagePicker _picker = ImagePicker();
 
   // Camera & Gemini State
   CameraController? _cameraController;
   bool _isCameraInitialized = false;
-  bool _isAnalyzing = false; // Status untuk loading saat AI bekerja
+  bool _isAnalyzing = false;
   final model = GenerativeModel(model: 'gemini-2.5-flash', apiKey: apiKey);
 
-  // --- TFLite State ---
-  late TFLiteService _tfliteService;
+  // Model Service State
+  late ModelService _modelService;
   bool _isTfliteInitialized = false;
-  // --------------------
+
+  // === OOD DETECTION THRESHOLDS (sama seperti Python) ===
+  static const double MIN_CONFIDENCE = 0.55;
+  static const double MIN_TOP_GAP = 0.50;
+  static const double MAX_ENTROPY_THRESHOLD = 1.0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _initializeFirebase(); // 🔹 Tambahkan ini
+    _initializeFirebase();
     _initializeCamera();
     _initializeTFLite();
   }
@@ -64,22 +66,25 @@ class _DetectorPageState extends State<DetectorPage> with WidgetsBindingObserver
   }
 
   Future<void> _initializeTFLite() async {
-    _tfliteService = TFLiteService();
+    _modelService = ModelService();
     try {
-      await _tfliteService.loadModel();
+      await _modelService.initialize();
       if (mounted) {
         setState(() => _isTfliteInitialized = true);
+        print("✅ Model TFLite berhasil dimuat");
       }
     } catch (e) {
-      print("Error inisialisasi TFLite: $e");
+      print("❌ Error inisialisasi TFLite: $e");
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Error TFLite: Gagal memuat model.")),
+          SnackBar(
+            content: Text("Error TFLite: Gagal memuat model - $e"),
+            backgroundColor: Colors.red,
+          ),
         );
       }
     }
   }
-
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -87,7 +92,7 @@ class _DetectorPageState extends State<DetectorPage> with WidgetsBindingObserver
     if (cameraController == null || !cameraController.value.isInitialized) return;
     if (state == AppLifecycleState.inactive) {
       cameraController.dispose();
-      _tfliteService.dispose();
+      _modelService.dispose();
     } else if (state == AppLifecycleState.resumed) {
       _initializeCamera();
       _initializeTFLite();
@@ -98,7 +103,7 @@ class _DetectorPageState extends State<DetectorPage> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _cameraController?.dispose();
-    _tfliteService.dispose();
+    _modelService.dispose();
     super.dispose();
   }
 
@@ -130,29 +135,81 @@ class _DetectorPageState extends State<DetectorPage> with WidgetsBindingObserver
     }
   }
 
-  // Tambahkan fungsi ini di _DetectorPageState
-  String _cleanResultText(String rawText) {
-    String cleaned = rawText;
-
-    // 1️⃣ Hapus semua heading Markdown, misal ##, ###, #### di awal baris
-    cleaned = cleaned.replaceAll(RegExp(r'^\s*#{1,6}\s*', multiLine: true), '');
-
-    // 2️⃣ Hapus semua bold atau italic Markdown **, __, *, _
-    cleaned = cleaned.replaceAll(RegExp(r'(\*\*|__|\*|_)'), '');
-
-    // 3️⃣ Hapus strikethrough ~~
-    cleaned = cleaned.replaceAll('~~', '');
-
-    // 4️⃣ Bersihkan baris kosong berlebih
-    cleaned = cleaned.replaceAll(RegExp(r'\n{2,}'), '\n');
-
-    // 5️⃣ Trim spasi di awal/akhir
-    cleaned = cleaned.trim();
-
-    return cleaned;
+  // === FUNGSI OOD DETECTION (Ported dari Python) ===
+  
+  /// Hitung entropy dari distribusi probabilitas
+  double _calculateEntropy(List<double> predictions) {
+    double entropy = 0.0;
+    for (var p in predictions) {
+      if (p > 1e-10) {
+        entropy += -p * math.log(p);
+      }
+    }
+    return entropy;
   }
 
+  /// Multi-criteria OOD detection
+  Map<String, dynamic> _isOutOfDistribution(
+      List<double> predictions, 
+      double topConf, 
+      double topGap
+  ) {
+    final entropy = _calculateEntropy(predictions);
 
+    // Criterion 1: Low confidence
+    if (topConf < MIN_CONFIDENCE) {
+      return {
+        'isOOD': true,
+        'reason': 'Confidence terlalu rendah (${(topConf * 100).toStringAsFixed(1)}% < ${(MIN_CONFIDENCE * 100).toStringAsFixed(0)}%)',
+        'entropy': entropy,
+      };
+    }
+
+    // Criterion 2: Small gap between top predictions
+    if (topGap < MIN_TOP_GAP) {
+      return {
+        'isOOD': true,
+        'reason': 'Model bingung - gap antar prediksi terlalu kecil (${(topGap * 100).toStringAsFixed(1)}%)',
+        'entropy': entropy,
+      };
+    }
+
+    // Criterion 3: High entropy (uniform distribution)
+    if (entropy > MAX_ENTROPY_THRESHOLD) {
+      return {
+        'isOOD': true,
+        'reason': 'Distribusi probabilitas terlalu merata (entropy: ${entropy.toStringAsFixed(2)})',
+        'entropy': entropy,
+      };
+    }
+
+    // Criterion 4: Check if predictions are too uniform
+    final maxPred = predictions.reduce(math.max);
+    final meanPred = predictions.reduce((a, b) => a + b) / predictions.length;
+    if (maxPred < 2 * meanPred) {
+      return {
+        'isOOD': true,
+        'reason': 'Tidak ada prediksi yang dominan',
+        'entropy': entropy,
+      };
+    }
+
+    return {
+      'isOOD': false,
+      'reason': null,
+      'entropy': entropy,
+    };
+  }
+
+  String _cleanResultText(String rawText) {
+    String cleaned = rawText;
+    cleaned = cleaned.replaceAll(RegExp(r'^\s*#{1,6}\s*', multiLine: true), '');
+    cleaned = cleaned.replaceAll(RegExp(r'(\*\*|__|\*|_)'), '');
+    cleaned = cleaned.replaceAll('~~', '');
+    cleaned = cleaned.replaceAll(RegExp(r'\n{2,}'), '\n');
+    cleaned = cleaned.trim();
+    return cleaned;
+  }
 
   Future<void> _performDetectionGemini() async {
     if (_image == null || _isAnalyzing) return;
@@ -202,10 +259,8 @@ Jelaskan secara singkat apa yang menyebabkan penyakit ini (misalnya jamur, bakte
       final response = await model.generateContent([content]);
       final geminiResultText = response.text ?? "Maaf, diagnosis gagal mendapatkan respons.";
 
-      // Bersihkan Markdown
       final cleanedResult = _cleanResultText(geminiResultText);
 
-      // Simpan ke Realtime Database
       await _saveDetectionToRealtimeDB(
         method: "Gemini",
         label: cleanedResult,
@@ -213,7 +268,6 @@ Jelaskan secara singkat apa yang menyebabkan penyakit ini (misalnya jamur, bakte
       );
 
       if (mounted) {
-        // Tampilkan hasil bersih
         await Navigator.of(context).push(
           MaterialPageRoute(
             builder: (context) => HasilPage(
@@ -241,51 +295,163 @@ Jelaskan secara singkat apa yang menyebabkan penyakit ini (misalnya jamur, bakte
     }
   }
 
+  /// Deteksi CNN dengan OOD Detection yang diimprove
   Future<void> _performDetectionCNN() async {
     if (_image == null || _isAnalyzing || !_isTfliteInitialized) return;
 
     setState(() => _isAnalyzing = true);
 
     try {
-      // 🔥 Panggil TFLiteService versi kamu
-      final result = await _tfliteService.predict(_image!);
+      // Panggil classifyMelon dari ModelService
+      final result = await _modelService.classifyMelon(_image!);
 
-      final String label = result["label"];
-      final double confidence = result["confidence"];
+      if (result['success'] == true) {
+        final data = result['data'];
+        final String label = data['label'];
+        final double confidence = data['confidence'];
+        
+        // Ambil semua probabilitas untuk OOD detection
+        final List<double> allPredictions = List<double>.from(data['allPredictions'] ?? []);
+        final List<String> allLabels = List<String>.from(data['allLabels'] ?? []);
 
-      final String formattedCnnOutput = """
-⚡ Hasil Deteksi CNN (Offline)
+        // Hitung top gap (selisih antara top 1 dan top 2)
+        double topGap = 0.0;
+        if (allPredictions.length >= 2) {
+          final sortedPreds = List<double>.from(allPredictions)..sort((a, b) => b.compareTo(a));
+          topGap = sortedPreds[0] - sortedPreds[1];
+        }
 
-📌 Identifikasi: $label
-🎯 Confidence: ${(confidence * 100).toStringAsFixed(2)} %
+        // Lakukan OOD Detection
+        final oodResult = _isOutOfDistribution(allPredictions, confidence, topGap);
+        final bool isOOD = oodResult['isOOD'];
+        final String? oodReason = oodResult['reason'];
+        final double entropy = oodResult['entropy'];
 
-Catatan:
-- Model menggunakan YOLOv8-Classification (TFLite).
+        String formattedCnnOutput;
+
+        if (isOOD) {
+          // === GAMBAR DITOLAK (OUT-OF-DISTRIBUTION) ===
+          formattedCnnOutput = """
+======================================================================
+⚠️  PERINGATAN: GAMBAR DITOLAK (OUT-OF-DISTRIBUTION)
+======================================================================
+
+📊 ANALISIS MODEL:
+   • Top Confidence: ${(confidence * 100).toStringAsFixed(2)}%
+   • Gap to 2nd: ${(topGap * 100).toStringAsFixed(2)}%
+   • Entropy: ${entropy.toStringAsFixed(3)} (lower = more certain)
+
+❌ Alasan Penolakan:
+   $oodReason
+
+💡 Kemungkinan Penyebab:
+   • Bukan gambar daun melon
+   • Gambar terlalu blur atau gelap
+   • Objek dalam gambar tidak sesuai dengan training data
+   • Background terlalu dominan
+
+🔧 Saran Perbaikan:
+   • Pastikan gambar adalah DAUN MELON yang jelas
+   • Ambil foto dengan pencahayaan baik
+   • Fokus pada daun (tidak blur)
+   • Hindari background yang ramai
+
+📍 Prediksi Terbaik (TIDAK RELIABEL):
+   $label - ${(confidence * 100).toStringAsFixed(2)}%
+
+⚠️  JANGAN GUNAKAN PREDIKSI INI UNTUK KEPUTUSAN PENTING!
+
+📈 Distribusi Probabilitas:
 """;
 
-      // 🔥 Simpan ke database
-      await _saveDetectionToRealtimeDB(
-        method: "CNN",
-        label: label,
-        confidence: confidence,
-      );
+          // Tambahkan distribusi probabilitas
+          final sortedIndices = List.generate(allPredictions.length, (i) => i)
+            ..sort((a, b) => allPredictions[b].compareTo(allPredictions[a]));
 
-      if (mounted) {
-        await Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (context) => HasilPage(
-              result: DetectionResult(
-                rawGeminiOutput: formattedCnnOutput,
-                method: "CNN",
+          for (var idx in sortedIndices) {
+            final conf = allPredictions[idx];
+            final barLength = (conf * 50).round();
+            final bar = "█" * barLength + "░" * (50 - barLength);
+            final marker = idx == sortedIndices[0] ? "👈" : "  ";
+            formattedCnnOutput += "\n  ${allLabels[idx].padRight(20)} [$bar] ${(conf * 100).toStringAsFixed(2)}% $marker";
+          }
+
+          formattedCnnOutput += "\n======================================================================";
+
+          // Simpan ke database dengan flag OOD
+          await _saveDetectionToRealtimeDB(
+            method: "CNN_OOD_REJECTED",
+            label: "REJECTED: $oodReason",
+            confidence: confidence,
+          );
+
+        } else {
+          // === PREDIKSI VALID ===
+          formattedCnnOutput = """
+======================================================================
+✅ PREDIKSI VALID - Model Yakin dengan Hasilnya
+======================================================================
+
+📊 ANALISIS MODEL:
+   • Top Confidence: ${(confidence * 100).toStringAsFixed(2)}%
+   • Gap to 2nd: ${(topGap * 100).toStringAsFixed(2)}%
+   • Entropy: ${entropy.toStringAsFixed(3)} (lower = more certain)
+
+🎯 Hasil Prediksi:
+   Kelas: $label
+   Confidence: ${(confidence * 100).toStringAsFixed(2)}%
+   Status: ✅ Terpercaya
+
+📈 Distribusi Probabilitas:
+""";
+
+          // Tambahkan distribusi probabilitas
+          final sortedIndices = List.generate(allPredictions.length, (i) => i)
+            ..sort((a, b) => allPredictions[b].compareTo(allPredictions[a]));
+
+          for (var idx in sortedIndices) {
+            final conf = allPredictions[idx];
+            final barLength = (conf * 50).round();
+            final bar = "█" * barLength + "░" * (50 - barLength);
+            final marker = idx == sortedIndices[0] ? "👈" : "  ";
+            formattedCnnOutput += "\n  ${allLabels[idx].padRight(20)} [$bar] ${(conf * 100).toStringAsFixed(2)}% $marker";
+          }
+
+          formattedCnnOutput += "\n\nCatatan:";
+          formattedCnnOutput += "\n- Model menggunakan MobileNetV2 (TFLite)";
+          formattedCnnOutput += "\n- Deteksi offline tanpa koneksi internet";
+          formattedCnnOutput += "\n======================================================================";
+
+          // Simpan ke database
+          await _saveDetectionToRealtimeDB(
+            method: "CNN",
+            label: label,
+            confidence: confidence,
+          );
+        }
+
+        if (mounted) {
+          await Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (context) => HasilPage(
+                result: DetectionResult(
+                  rawGeminiOutput: formattedCnnOutput,
+                  method: isOOD ? "CNN_OOD_REJECTED" : "CNN",
+                ),
               ),
             ),
-          ),
-        );
+          );
+        }
+      } else {
+        throw Exception(result['error'] ?? 'Unknown error');
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("Error Deteksi CNN: $e")),
+          SnackBar(
+            content: Text("Error Deteksi CNN: $e"),
+            backgroundColor: Colors.red,
+          ),
         );
       }
     } finally {
@@ -298,7 +464,6 @@ Catatan:
     }
   }
 
-  // 🔹 Tambahan baru: Simpan hasil ke Realtime Database
   Future<void> _saveDetectionToRealtimeDB({
     required String method,
     required String label,
@@ -315,11 +480,10 @@ Catatan:
           .ref("users/${user.uid}/detections")
           .push();
 
-      // Simpan versi ringkas (label) dan versi lengkap (fullText)
       await dbRef.set({
         'method': method,
-        'label': label.length > 100 ? label.substring(0, 100) + '...' : label, // ringkas untuk list
-        'fullText': label, // simpan seluruh teks lengkap
+        'label': label.length > 100 ? label.substring(0, 100) + '...' : label,
+        'fullText': label,
         'confidence': confidence,
         'timestamp': DateTime.now().toIso8601String(),
       });
@@ -329,7 +493,6 @@ Catatan:
       print("❌ Gagal menyimpan ke Realtime Database: $e");
     }
   }
-
 
   Future<void> _takePhoto() async {
     if (!_isCameraInitialized || _cameraController == null || _cameraController!.value.isTakingPicture || _isAnalyzing) {
@@ -365,7 +528,6 @@ Catatan:
       return Scaffold(
         appBar: AppBar(
           backgroundColor: primaryColor,
-          // Teks UI: Sudah Bahasa Indonesia
           title: const Text("Detektor Daun Melon", style: TextStyle(color: Colors.white)),
         ),
         body: const Center(
@@ -374,7 +536,6 @@ Catatan:
             children: [
               CircularProgressIndicator(color: primaryColor),
               SizedBox(height: 16),
-              // Teks UI: Sudah Bahasa Indonesia
               Text("Menganalisis gambar...", style: TextStyle(fontSize: 16, color: primaryColor)),
             ],
           ),
@@ -385,7 +546,6 @@ Catatan:
     return Scaffold(
       appBar: AppBar(
         backgroundColor: primaryColor,
-        // Teks UI: Sudah Bahasa Indonesia
         title: const Text(
           "Detektor Daun Melon",
           style: TextStyle(color: Colors.white),
@@ -398,7 +558,6 @@ Catatan:
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             const SizedBox(height: 12),
-            // Teks UI: Sudah Bahasa Indonesia
             Text(
               "Deteksi penyakit daun melon secara cepat dengan AI.",
               style: TextStyle(
@@ -422,7 +581,7 @@ Catatan:
                           width: circleSize,
                           height: _cameraController!.value.aspectRatio != 0
                               ? circleSize / _cameraController!.value.aspectRatio
-                              : circleSize, // fallback aman kalau aspectRatio 0
+                              : circleSize,
                           child: CameraPreview(_cameraController!),
                         ),
                       ),
@@ -476,7 +635,6 @@ Catatan:
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
                 icon: const Icon(Icons.image, color: primaryColor),
-                // Teks UI: Sudah Bahasa Indonesia
                 label: const Text(
                   "Unggah Dari Galeri",
                   style: TextStyle(color: primaryColor, fontSize: 15),
@@ -485,7 +643,6 @@ Catatan:
             ),
             const SizedBox(height: 28),
             if (_image != null) ...[
-              // Teks UI: Sudah Bahasa Indonesia
               const Text(
                 "Gambar Terpilih:",
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
@@ -511,7 +668,6 @@ Catatan:
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                   ),
                   icon: const Icon(Icons.psychology, color: Colors.white),
-                  // Teks UI: Sudah Bahasa Indonesia
                   label: const Text(
                     "DETEKSI GEMINI (ONLINE)",
                     style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
@@ -530,7 +686,6 @@ Catatan:
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                     ),
                     icon: const Icon(Icons.speed_rounded, color: Colors.deepOrange),
-                    // Teks UI: Sudah Bahasa Indonesia
                     label: const Text(
                       "KLASIFIKASI CNN (OFFLINE)",
                       style: TextStyle(color: Colors.deepOrange, fontSize: 14),
@@ -538,25 +693,21 @@ Catatan:
                   ),
                 )
               else
-              // Teks UI: Sudah Bahasa Indonesia
                 const Padding(
                   padding: EdgeInsets.all(8.0),
                   child: Text("Model offline sedang dimuat...", style: TextStyle(color: Colors.grey)),
                 ),
               const SizedBox(height: 28),
             ],
-            // Teks UI: Sudah Bahasa Indonesia
             _buildSectionTitle("Fitur Utama", primaryColor),
             const SizedBox(height: 8),
-            // Teks UI: Sudah Bahasa Indonesia
             _featureCard(Icons.auto_awesome, "Analisis Detail AI", "Dapatkan penjelasan lengkap dari Gemini AI."),
+            _featureCard(Icons.shield_outlined, "OOD Detection", "Menolak gambar yang bukan daun melon secara otomatis."),
             _featureCard(Icons.healing, "Saran Perawatan", "Solusi dan tips pencegahan penyakit."),
             _featureCard(Icons.wifi_off, "Mode Offline Cepat", "Klasifikasi instan tanpa koneksi internet."),
             const SizedBox(height: 20),
-            // Teks UI: Sudah Bahasa Indonesia
             _buildSectionTitle("Tips Akurasi", primaryColor),
             const SizedBox(height: 8),
-            // Teks UI: Sudah Bahasa Indonesia
             const Text(
               "Pastikan gambar daun fokus, mendapat cahaya yang cukup, dan tidak blur untuk hasil deteksi terbaik.",
               style: TextStyle(fontSize: 14, color: Colors.black54),

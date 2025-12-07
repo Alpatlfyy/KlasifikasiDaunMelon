@@ -1,127 +1,146 @@
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
-
-import 'package:flutter/services.dart';
-import 'package:image/image.dart' as img;
 import 'package:tflite_flutter/tflite_flutter.dart';
+import 'package:image/image.dart' as img;
 
 class TFLiteService {
   Interpreter? _interpreter;
-  late List<String> labels;
+  List<String>? _labels;
+  bool _isModelLoaded = false;
 
-  static final TFLiteService _instance = TFLiteService._internal();
-  factory TFLiteService() => _instance;
-  TFLiteService._internal();
+  // Getter untuk cek status model
+  bool get isModelLoaded => _isModelLoaded;
 
-  // ========================================================================
-  // LOAD MODEL
-  // ========================================================================
-  Future<void> loadModel() async {
+  /// Load model TFLite dari file lokal
+  Future<void> loadModel(String modelPath, String labelsPath) async {
     try {
-      _interpreter = await Interpreter.fromAsset(
-        'model/best_float16.tflite',
-        options: InterpreterOptions()..threads = 2,
-      );
+      print('🔄 Loading TFLite model...');
 
-      labels = await rootBundle
-          .loadString('model/labels.txt')
-          .then((value) => value.split('\n').where((e) => e.trim().isNotEmpty).toList());
+      // Load interpreter
+      _interpreter = await Interpreter.fromFile(File(modelPath));
 
-      print("✅ TFLite berhasil di-load! Jumlah label: ${labels.length}");
+      // Load labels
+      final labelsFile = File(labelsPath);
+      final labelsContent = await labelsFile.readAsString();
+      _labels = labelsContent.split('\n').where((label) => label.isNotEmpty).toList();
+
+      _isModelLoaded = true;
+      print('✅ Model loaded successfully!');
+      print('📋 Classes: $_labels');
     } catch (e) {
-      print("❌ Gagal load TFLite: $e");
+      print('❌ Error loading model: $e');
+      _isModelLoaded = false;
       rethrow;
     }
   }
 
-  // ========================================================================
-  // PREPROCESS: File → Float32List (1,224,224,3)
-  // ========================================================================
-  Future<Float32List> _preprocess(File imageFile) async {
-    final imgBytes = await imageFile.readAsBytes();
-    img.Image? oriImage = img.decodeImage(imgBytes);
+  /// Preprocessing gambar: resize + normalize
+  Uint8List preprocessImage(File imageFile, {int targetSize = 150}) {
+    // Baca gambar
+    final imageBytes = imageFile.readAsBytesSync();
+    img.Image? image = img.decodeImage(imageBytes);
 
-    if (oriImage == null) {
-      throw Exception("Gambar tidak dapat dibuka/dikonversi.");
+    if (image == null) {
+      throw Exception('Failed to decode image');
     }
 
-    final resized = img.copyResize(oriImage, width: 224, height: 224);
+    // Resize ke 150x150 (sesuai model)
+    img.Image resized = img.copyResize(image, width: targetSize, height: targetSize);
 
-    // YOLOv8-Classification TFLite: input shape [1,224,224,3]
-    final Float32List inputBuffer = Float32List(224 * 224 * 3);
-    int index = 0;
+    // Convert ke Float32List dan normalize [0-1]
+    var input = Float32List(1 * targetSize * targetSize * 3);
+    int pixelIndex = 0;
 
-    for (int y = 0; y < 224; y++) {
-      for (int x = 0; x < 224; x++) {
+    for (int y = 0; y < targetSize; y++) {
+      for (int x = 0; x < targetSize; x++) {
+        // Cara baru mengakses pixel di image package 4.x
         final pixel = resized.getPixel(x, y);
-
-        inputBuffer[index++] = pixel.r / 255.0;
-        inputBuffer[index++] = pixel.g / 255.0;
-        inputBuffer[index++] = pixel.b / 255.0;
+        input[pixelIndex++] = pixel.r / 255.0;  // Red
+        input[pixelIndex++] = pixel.g / 255.0;  // Green
+        input[pixelIndex++] = pixel.b / 255.0;  // Blue
       }
     }
 
-    return inputBuffer;
+    return input.buffer.asUint8List();
   }
 
-  // ========================================================================
-  // SOFTMAX
-  // ========================================================================
-  List<double> _softmax(List<double> logits) {
-    double maxLogit = logits.reduce(max);
-    List<double> expVals = logits.map((e) => exp(e - maxLogit)).toList();
-    double sum = expVals.reduce((a, b) => a + b);
-    return expVals.map((e) => e / sum).toList();
-  }
-
-  // ========================================================================
-  // PREDICT
-  // ========================================================================
+  /// Prediksi gambar dan return hasil klasifikasi
   Future<Map<String, dynamic>> predict(File imageFile) async {
-    if (_interpreter == null) {
-      await loadModel();
+    if (!_isModelLoaded || _interpreter == null || _labels == null) {
+      throw Exception('Model belum di-load! Panggil loadModel() dulu.');
     }
 
-    final input = await _preprocess(imageFile);
+    try {
+      // Preprocessing
+      final inputBytes = preprocessImage(imageFile);
+      final input = Float32List.view(inputBytes.buffer);
 
-    // OUTPUT shape: [1, num_classes]
-    final output = List.filled(labels.length, 0.0).reshape([1, labels.length]);
+      // Reshape input: [1, 150, 150, 3]
+      final inputTensor = input.reshape([1, 150, 150, 3]);
 
-    _interpreter!.run(input.reshape([1, 224, 224, 3]), output);
+      // Output tensor: [1, num_classes]
+      final output = List.filled(1 * _labels!.length, 0.0).reshape([1, _labels!.length]);
 
-    final List<double> logits = output[0].cast<double>();
-    final probs = _softmax(logits);
+      // Run inference
+      _interpreter!.run(inputTensor, output);
 
-    // Ambil label paling tinggi
-    int maxIndex = 0;
-    double maxValue = probs[0];
+      // Parse hasil
+      final probabilities = output[0] as List<double>;
 
-    for (int i = 1; i < probs.length; i++) {
-      if (probs[i] > maxValue) {
-        maxValue = probs[i];
-        maxIndex = i;
+      // Cari kelas dengan confidence tertinggi
+      double maxProb = probabilities[0];
+      int maxIndex = 0;
+
+      for (int i = 1; i < probabilities.length; i++) {
+        if (probabilities[i] > maxProb) {
+          maxProb = probabilities[i];
+          maxIndex = i;
+        }
       }
-    }
 
-    return {
-      "label": labels[maxIndex],
-      "confidence": maxValue,
-      "raw_probabilities": probs,
-    };
+      // Build confidence map untuk semua kelas
+      Map<String, double> confidenceMap = {};
+      for (int i = 0; i < _labels!.length; i++) {
+        confidenceMap[_labels![i]] = probabilities[i];
+      }
+
+      return {
+        'label': _labels![maxIndex],
+        'confidence': maxProb,
+        'allConfidences': confidenceMap,
+        'index': maxIndex,
+      };
+    } catch (e) {
+      print('❌ Prediction error: $e');
+      rethrow;
+    }
   }
 
-  // ========================================================================
-  // DISPOSE
-  // ========================================================================
-  void dispose() {
-    try {
-      _interpreter?.close();
-      print("🧹 Interpreter TFLite dibersihkan.");
-    } catch (e) {
-      print("⚠ Error saat dispose: $e");
-    } finally {
-      _interpreter = null;
+  /// Prediksi dengan threshold minimum
+  Future<Map<String, dynamic>> predictWithThreshold(
+      File imageFile,
+      {double minConfidence = 0.5}
+      ) async {
+    final result = await predict(imageFile);
+
+    if (result['confidence'] < minConfidence) {
+      return {
+        'label': 'Unknown',
+        'confidence': result['confidence'],
+        'message': 'Confidence terlalu rendah (< ${minConfidence * 100}%)',
+        'allConfidences': result['allConfidences'],
+      };
     }
+
+    return result;
+  }
+
+  /// Dispose resources
+  void dispose() {
+    _interpreter?.close();
+    _interpreter = null;
+    _labels = null;
+    _isModelLoaded = false;
+    print('🗑️ TFLite resources disposed');
   }
 }

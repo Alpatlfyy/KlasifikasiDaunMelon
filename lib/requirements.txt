@@ -1,0 +1,9 @@
+tqdm
+firebase-admin
+Pillow
+tensorflow
+scikit-learn
+split-folders
+numpy
+matplotlib
+seaborn
